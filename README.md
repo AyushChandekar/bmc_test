@@ -6,7 +6,8 @@ A Next.js creator-support page using Cashfree for payments and Supabase for the 
 
 - One-time coffee support at ₹470 per coffee, with preset and custom quantities.
 - Optional supporter name and public message, with a private-message option.
-- Cashfree-hosted checkout and a webhook-backed supporter feed.
+- Cashfree-hosted checkout, return-time order verification, and a webhook-backed supporter feed.
+- A database ledger of Cashfree payment attempts, safe for repeated webhook deliveries and payment retries.
 - Creator bio, YouTube link, and share action.
 
 ## Local setup
@@ -18,7 +19,7 @@ A Next.js creator-support page using Cashfree for payments and Supabase for the 
    ```
 
 2. Copy `.env.example` to `.env.local`, then set your Cashfree and Supabase values. Do not commit `.env.local` or share the Cashfree secret key.
-3. Run `schema.sql` in the Supabase SQL Editor.
+3. Run the current `schema.sql` in the Supabase SQL Editor. It is safe to rerun on an existing installation; it adds payment-attempt tracking, update timestamps, and a service-role-only payment update function.
 4. Start the app:
 
    ```bash
@@ -29,6 +30,8 @@ A Next.js creator-support page using Cashfree for payments and Supabase for the 
    - `CASHFREE_ENV=production`
    - `NEXT_PUBLIC_SITE_URL=https://your-domain.example`
 6. Configure the Cashfree payment webhook to call `https://your-domain.example/api/webhook`.
+
+The database stores each support order, its lifecycle timestamps, and one row per Cashfree payment attempt. Only verified successful payments transition an order to `PAID`; failed individual attempts remain recorded while the supporter can retry. Private supporter names are anonymized by the server before the public feed response. The Supabase service-role key must remain server-side.
 
 ## Hosting and costs
 

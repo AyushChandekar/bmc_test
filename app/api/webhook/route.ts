@@ -1,16 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { createClient } from '@supabase/supabase-js';
 import crypto from 'crypto';
+import { getAdminSupabase, getCashfreeConfig } from '../_lib/services';
 
-function getSupabase() {
-  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
-  const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-
-  if (!url || !serviceRoleKey || url.includes('your-project') || serviceRoleKey.includes('your_supabase')) {
-    throw new Error('Supabase is not configured');
-  }
-
-  return createClient(url, serviceRoleKey);
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function verifyCashfreeSignature(
@@ -19,87 +12,92 @@ function verifyCashfreeSignature(
   receivedSignature: string,
   secretKey: string
 ): boolean {
-  const signedPayload = timestamp + rawBody;
   const expectedSignature = crypto
     .createHmac('sha256', secretKey)
-    .update(signedPayload)
+    .update(timestamp + rawBody)
     .digest('base64');
-
   const expectedBuffer = Buffer.from(expectedSignature, 'utf8');
   const receivedBuffer = Buffer.from(receivedSignature, 'utf8');
 
-  if (expectedBuffer.length !== receivedBuffer.length) {
-    return false;
-  }
-
-  return crypto.timingSafeEqual(expectedBuffer, receivedBuffer);
+  return (
+    expectedBuffer.length === receivedBuffer.length &&
+    crypto.timingSafeEqual(expectedBuffer, receivedBuffer)
+  );
 }
 
 export async function POST(req: NextRequest) {
-  try {
-    const secretKey = process.env.CASHFREE_SECRET_KEY;
-    if (!secretKey) {
-      return NextResponse.json({ error: 'Cashfree is not configured' }, { status: 503 });
-    }
+  const cashfree = getCashfreeConfig();
+  const supabase = getAdminSupabase();
 
-    const supabase = getSupabase();
-
-    // 1. Read exact raw body text before JSON parsing
-    const rawBody = await req.text();
-    const signature = req.headers.get('x-webhook-signature') ?? '';
-    const timestamp = req.headers.get('x-webhook-timestamp') ?? '';
-
-    if (!signature || !timestamp) {
-      return NextResponse.json({ error: 'Missing webhook headers' }, { status: 400 });
-    }
-
-    // 2. Verify HMAC-SHA256 signature
-    const isValid = verifyCashfreeSignature(
-      timestamp,
-      rawBody,
-      signature,
-      secretKey
-    );
-
-    if (!isValid) {
-      return NextResponse.json({ error: 'Invalid signature' }, { status: 401 });
-    }
-
-    // 3. Parse event and update Supabase
-    const payload = JSON.parse(rawBody);
-    const eventType = payload.type;
-    const orderId = payload?.data?.order?.order_id;
-    const cfPaymentId = payload?.data?.payment?.cf_payment_id?.toString();
-
-    if (!orderId) {
-      return NextResponse.json({ status: 'ignored' }, { status: 200 });
-    }
-
-    if (eventType === 'PAYMENT_SUCCESS_WEBHOOK') {
-      const { error } = await supabase
-        .from('supports')
-        .update({
-          status: 'PAID',
-          cashfree_payment_id: cfPaymentId ?? null,
-          paid_at: new Date().toISOString(),
-        })
-        .eq('order_id', orderId);
-
-      if (error) {
-        console.error('Supabase update error:', error);
-        return NextResponse.json({ error: 'Database update failed' }, { status: 500 });
-      }
-    } else if (eventType === 'PAYMENT_FAILED_WEBHOOK') {
-      await supabase
-        .from('supports')
-        .update({ status: 'FAILED' })
-        .eq('order_id', orderId)
-        .eq('status', 'PENDING');
-    }
-
-    return NextResponse.json({ received: true }, { status: 200 });
-  } catch (err) {
-    console.error('Webhook processing error:', err);
-    return NextResponse.json({ error: 'Webhook handler error' }, { status: 500 });
+  if (!cashfree) {
+    return NextResponse.json({ error: 'Cashfree is not configured correctly' }, { status: 503 });
   }
+  if (!supabase) {
+    return NextResponse.json({ error: 'Supabase is not configured' }, { status: 503 });
+  }
+
+  const rawBody = await req.text();
+  const signature = req.headers.get('x-webhook-signature') ?? '';
+  const timestamp = req.headers.get('x-webhook-timestamp') ?? '';
+
+  if (!signature || !timestamp) {
+    return NextResponse.json({ error: 'Missing webhook headers' }, { status: 400 });
+  }
+  if (!verifyCashfreeSignature(timestamp, rawBody, signature, cashfree.secretKey)) {
+    return NextResponse.json({ error: 'Invalid signature' }, { status: 401 });
+  }
+
+  let payload: unknown;
+  try {
+    payload = JSON.parse(rawBody);
+  } catch {
+    return NextResponse.json({ error: 'Invalid webhook JSON' }, { status: 400 });
+  }
+
+  if (!isRecord(payload) || typeof payload.type !== 'string') {
+    return NextResponse.json({ error: 'Invalid webhook payload' }, { status: 400 });
+  }
+  if (payload.type !== 'PAYMENT_SUCCESS_WEBHOOK' && payload.type !== 'PAYMENT_FAILED_WEBHOOK') {
+    return NextResponse.json({ received: true }, { status: 200 });
+  }
+
+  const data = payload.data;
+  const order = isRecord(data) ? data.order : undefined;
+  const payment = isRecord(data) ? data.payment : undefined;
+  const paymentId =
+    isRecord(payment) &&
+    (typeof payment.cf_payment_id === 'string' || typeof payment.cf_payment_id === 'number')
+      ? String(payment.cf_payment_id)
+      : null;
+
+  if (
+    !isRecord(order) ||
+    typeof order.order_id !== 'string' ||
+    !isRecord(payment) ||
+    !paymentId ||
+    typeof payment.payment_status !== 'string' ||
+    typeof payment.payment_amount !== 'number' ||
+    !Number.isFinite(payment.payment_amount) ||
+    typeof payment.payment_currency !== 'string'
+  ) {
+    return NextResponse.json({ error: 'Invalid payment event data' }, { status: 400 });
+  }
+
+  const { error } = await supabase.rpc('record_support_payment_attempt', {
+    p_order_id: order.order_id,
+    p_cf_payment_id: paymentId,
+    p_payment_status: payment.payment_status,
+    p_payment_amount: payment.payment_amount,
+    p_payment_currency: payment.payment_currency,
+    p_payment_message:
+      typeof payment.payment_message === 'string' ? payment.payment_message : null,
+    p_event_type: payload.type,
+  });
+
+  if (error) {
+    console.error('Could not record Cashfree payment event:', error);
+    return NextResponse.json({ error: 'Database update failed' }, { status: 500 });
+  }
+
+  return NextResponse.json({ received: true }, { status: 200 });
 }

@@ -10,7 +10,6 @@ type Supporter = {
   supporter_name: string;
   message: string | null;
   coffees_count: number;
-  amount: number;
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -23,8 +22,7 @@ function isSupporter(value: unknown): value is Supporter {
     typeof value.id === "string" &&
     typeof value.supporter_name === "string" &&
     (typeof value.message === "string" || value.message === null) &&
-    typeof value.coffees_count === "number" &&
-    typeof value.amount === "number"
+    typeof value.coffees_count === "number"
   );
 }
 
@@ -44,16 +42,10 @@ export default function Home() {
 
   useEffect(() => {
     const orderId = new URLSearchParams(window.location.search).get("order_id");
-    if (orderId) {
-      setStatus(
-        "Thanks for supporting! Cashfree is confirming the payment. Successful payments will appear in the supporters list shortly."
-      );
-      window.history.replaceState({}, "", window.location.pathname);
-    }
 
     async function loadSupporters() {
       try {
-        const response = await fetch("/api/supporters");
+        const response = await fetch("/api/supporters", { cache: "no-store" });
         const data: unknown = await response.json();
         if (!response.ok) {
           throw new Error(
@@ -70,6 +62,7 @@ export default function Home() {
           throw new Error("The supporter feed returned an invalid response.");
         }
         setSupporters(data.supporters);
+        setSupporterError("");
       } catch (error) {
         setSupporterError(
           error instanceof Error ? error.message : "Could not load recent supporters."
@@ -77,7 +70,64 @@ export default function Home() {
       }
     }
 
-    void loadSupporters();
+    async function verifyReturnedPayment() {
+      if (!orderId) {
+        await loadSupporters();
+        return;
+      }
+
+      setStatus("Verifying your payment with Cashfree...");
+      try {
+        let confirmed = false;
+        for (let attempt = 0; attempt < 5; attempt += 1) {
+          const response = await fetch("/api/verify-order", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ orderId }),
+          });
+          const data: unknown = await response.json();
+
+          if (!response.ok) {
+            throw new Error(
+              isRecord(data) && typeof data.error === "string"
+                ? data.error
+                : "Could not verify the payment."
+            );
+          }
+          if (!isRecord(data) || typeof data.confirmed !== "boolean") {
+            throw new Error("Cashfree returned an invalid payment status.");
+          }
+          if (data.confirmed) {
+            confirmed = true;
+            break;
+          }
+          if (attempt < 4) {
+            await new Promise((resolve) => setTimeout(resolve, 1500));
+          }
+        }
+
+        setStatus(
+          confirmed
+            ? "Payment confirmed. Thanks for your support!"
+            : "Cashfree has not confirmed this payment yet. It will appear here once confirmed."
+        );
+        await loadSupporters();
+      } catch (error) {
+        setStatus(
+          error instanceof Error ? error.message : "Could not verify the payment."
+        );
+        await loadSupporters();
+      } finally {
+        window.history.replaceState({}, "", window.location.pathname);
+      }
+    }
+
+    void verifyReturnedPayment();
+    const refreshTimer = window.setInterval(() => {
+      void loadSupporters();
+    }, 30_000);
+
+    return () => window.clearInterval(refreshTimer);
   }, []);
 
   async function shareProfile() {
@@ -267,7 +317,7 @@ export default function Home() {
                 checked={isPrivate}
                 onChange={(event) => setIsPrivate(event.target.checked)}
               />
-              <span>Make my message private</span>
+              <span>Show my message anonymously</span>
             </label>
 
             <details className="receipt-details" open>
